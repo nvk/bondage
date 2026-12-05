@@ -109,6 +109,20 @@ For script-backed tools, `bondage` verifies:
 
 That means the trust object is the launch artifact set, not just a shell command name.
 
+## Credential helper maintenance
+
+Pinned `env_command` helpers execute before the sandbox starts. Their upgrades
+therefore require the same explicit trust decision as other launch artifacts.
+`repair` discovers a candidate through Homebrew's active `opt` link, restricts it
+to a newer canonical executable in the configured Cellar formula, and shows its
+path and hash for terminal confirmation. It does not execute the helper.
+
+An active Homebrew link is a discovery source, not proof of authenticity. Repair
+keeps the concrete path and fingerprint in the config, refuses existing-path
+hash changes, and rechecks candidates after confirmation. Unresolved changes
+remain manual. Shell aliases may select a config and invoke repair; they must
+not implement their own trust or automatic rehash policy.
+
 ## Rawdog
 
 `rawdog` is an explicit policy choice:

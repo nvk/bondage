@@ -1,6 +1,11 @@
 #ifndef BONDAGE_REPIN_H
 #define BONDAGE_REPIN_H
 
+#include <stdio.h>
+
+void
+bondage_print_repair_hint(FILE *stream, const char *config_path);
+
 int
 bondage_repin(const char *profile_name, const char *config_path);
 

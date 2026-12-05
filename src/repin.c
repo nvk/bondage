@@ -45,6 +45,14 @@ struct bondage_profile_field_update {
   struct bondage_named_list fp_profiles;
 };
 
+struct bondage_env_update {
+  char *name;
+  char *command;
+  char *pin;
+  char *old_fp;
+  struct bondage_profile_field_update binary;
+};
+
 struct bondage_repin_plan {
   char *selected_profile;
   struct bondage_value_update global_nono;
@@ -56,6 +64,13 @@ struct bondage_repin_plan {
   struct bondage_profile_field_update target;
   struct bondage_profile_field_update interpreter;
   struct bondage_profile_field_update package_root;
+  struct bondage_env_update *env;
+  size_t env_count;
+};
+
+struct bondage_config_snapshot {
+  char *path;
+  char fp[80];
 };
 
 static void
@@ -208,6 +223,16 @@ bondage_profile_field_update_free(struct bondage_profile_field_update *update)
 static void
 bondage_repin_plan_free(struct bondage_repin_plan *plan)
 {
+  size_t i;
+
+  for (i = 0; i < plan->env_count; i++) {
+    free(plan->env[i].name);
+    free(plan->env[i].command);
+    free(plan->env[i].pin);
+    free(plan->env[i].old_fp);
+    bondage_profile_field_update_free(&plan->env[i].binary);
+  }
+  free(plan->env);
   free(plan->selected_profile);
   free(plan->global_nono.value);
   free(plan->global_nono_fp.value);
@@ -271,23 +296,23 @@ bondage_version_cmp(const char *a, const char *b)
 {
   while (*a != '\0' || *b != '\0') {
     if (isdigit((unsigned char)*a) && isdigit((unsigned char)*b)) {
-      unsigned long na = 0;
-      unsigned long nb = 0;
+      const char *start_a;
+      const char *start_b;
+      size_t len_a, len_b;
+      int cmp;
 
       while (*a == '0') a++;
       while (*b == '0') b++;
-
-      while (isdigit((unsigned char)*a)) {
-        na = (na * 10UL) + (unsigned long)(*a - '0');
-        a++;
-      }
-      while (isdigit((unsigned char)*b)) {
-        nb = (nb * 10UL) + (unsigned long)(*b - '0');
-        b++;
-      }
-
-      if (na < nb) return -1;
-      if (na > nb) return 1;
+      start_a = a;
+      start_b = b;
+      while (isdigit((unsigned char)*a)) a++;
+      while (isdigit((unsigned char)*b)) b++;
+      len_a = (size_t)(a - start_a);
+      len_b = (size_t)(b - start_b);
+      if (len_a < len_b) return -1;
+      if (len_a > len_b) return 1;
+      cmp = strncmp(start_a, start_b, len_a);
+      if (cmp != 0) return cmp;
       continue;
     }
 
@@ -496,6 +521,229 @@ bondage_hash_tree_string(const char *path, char **out, char *errbuf, size_t errb
     return 0;
   }
   return 1;
+}
+
+/* Discover through opt, but approve only a canonical executable in the same
+ * Cellar rack, with the same relative path and a newer version. No PATH lookup,
+ * brew subprocess, or credential helper execution belongs in this operation. */
+static int
+bondage_resolve_env_upgrade(const char *path, int old_valid, char **replacement,
+                            char *errbuf, size_t errbufsz)
+{
+  const char *marker = strstr(path, "/Cellar/");
+  const char *formula;
+  const char *version;
+  const char *suffix;
+  const char *new_version;
+  char *opt = NULL;
+  char *keg = NULL;
+  char *candidate = NULL;
+  char *canonical = NULL;
+  char *old_version = NULL;
+  size_t prefix_len, formula_len, rack_len;
+  int ok = 0;
+
+  *replacement = NULL;
+  if (marker == NULL) {
+    if (old_valid) return 1;
+    bondage_set_error(errbuf, errbufsz, "missing helper outside a Homebrew Cellar: %s", path);
+    return 0;
+  }
+  formula = marker + strlen("/Cellar/");
+  version = strchr(formula, '/');
+  suffix = version == NULL ? NULL : strchr(version + 1, '/');
+  if (path[0] != '/' || version == NULL || suffix == NULL ||
+      version == formula || suffix == version + 1 || suffix[1] == '\0' ||
+      !isdigit((unsigned char)version[1]) ||
+      strstr(path, "/../") != NULL || strstr(path, "/./") != NULL ||
+      strstr(path, "//") != NULL) {
+    bondage_set_error(errbuf, errbufsz, "cannot parse canonical Homebrew helper path: %s", path);
+    return 0;
+  }
+  prefix_len = (size_t)(marker - path);
+  formula_len = (size_t)(version - formula);
+  rack_len = (size_t)(version - path);
+  opt = malloc(prefix_len + strlen("/opt/") + formula_len + 1);
+  old_version = bondage_xstrndup(version + 1, (size_t)(suffix - version - 1));
+  if (opt == NULL || old_version == NULL) goto oom;
+  snprintf(opt, prefix_len + strlen("/opt/") + formula_len + 1,
+           "%.*s/opt/%.*s", (int)prefix_len, path, (int)formula_len, formula);
+  keg = realpath(opt, NULL);
+  if (keg == NULL) {
+    if (old_valid && errno == ENOENT) { ok = 1; goto cleanup; }
+    bondage_set_error(errbuf, errbufsz, "cannot resolve active Homebrew helper %s: %s",
+                      opt, strerror(errno));
+    goto cleanup;
+  }
+  if (strncmp(keg, path, rack_len) != 0 || keg[rack_len] != '/' ||
+      keg[rack_len + 1] == '\0' || strchr(keg + rack_len + 1, '/') != NULL) {
+    bondage_set_error(errbuf, errbufsz, "active Homebrew helper escapes its configured formula: %s", opt);
+    goto cleanup;
+  }
+  new_version = keg + rack_len + 1;
+  if (!isdigit((unsigned char)*new_version)) {
+    bondage_set_error(errbuf, errbufsz, "cannot parse active Homebrew version: %s", keg);
+    goto cleanup;
+  }
+  if (!bondage_join_path2(keg, suffix + 1, &candidate, errbuf, errbufsz)) goto cleanup;
+  if (strcmp(candidate, path) == 0 && old_valid) { ok = 1; goto cleanup; }
+  if (bondage_version_cmp(new_version, old_version) <= 0) {
+    bondage_set_error(errbuf, errbufsz, "active Homebrew helper is not a newer version: %s", candidate);
+    goto cleanup;
+  }
+  canonical = realpath(candidate, NULL);
+  if (canonical == NULL) {
+    bondage_set_error(errbuf, errbufsz, "cannot resolve replacement helper %s: %s", candidate, strerror(errno));
+    goto cleanup;
+  }
+  if (strcmp(canonical, candidate) != 0) {
+    bondage_set_error(errbuf, errbufsz, "replacement helper is not canonical: %s", candidate);
+    goto cleanup;
+  }
+  *replacement = canonical;
+  canonical = NULL;
+  ok = 1;
+  goto cleanup;
+oom:
+  bondage_set_error(errbuf, errbufsz, "out of memory");
+cleanup:
+  free(opt);
+  free(keg);
+  free(candidate);
+  free(canonical);
+  free(old_version);
+  return ok;
+}
+
+static int
+bondage_build_env_plan(const struct bondage_profile *profile,
+                       struct bondage_repin_plan *plan, char *errbuf, size_t errbufsz)
+{
+  size_t i, j;
+
+  if (profile->env_command_fp.count == 0) return 1;
+  plan->env = calloc(profile->env_command.count, sizeof(*plan->env));
+  if (plan->env == NULL) {
+    bondage_set_error(errbuf, errbufsz, "out of memory");
+    return 0;
+  }
+  for (i = 0; i < profile->env_command.count; i++) {
+    const char *spec = profile->env_command.items[i];
+    const char *eq = strchr(spec, '=');
+    const char *start = eq + 1 + strspn(eq + 1, " \t");
+    size_t name_len = (size_t)(eq - spec);
+    size_t path_len = strcspn(start, " \t");
+    struct bondage_env_update *update = &plan->env[plan->env_count++];
+    struct stat st;
+    char detail[512];
+    int old_valid = 0;
+    size_t size;
+
+    update->name = bondage_xstrndup(spec, name_len);
+    update->binary.old_path = bondage_xstrndup(start, path_len);
+    if (update->name == NULL || update->binary.old_path == NULL) goto oom;
+    for (j = 0; j < profile->env_command_fp.count; j++) {
+      const char *pin = profile->env_command_fp.items[j];
+      if (strncmp(pin, spec, name_len) == 0 && pin[name_len] == '=') break;
+    }
+    /* The config parser enforces exact NAME coverage before this point. */
+    if (j == profile->env_command_fp.count) {
+      bondage_set_error(errbuf, errbufsz, "env_command %s has no matching pin", update->name);
+      return 0;
+    }
+    update->old_fp = bondage_xstrdup(profile->env_command_fp.items[j] + name_len + 1);
+    if (update->old_fp == NULL) goto oom;
+    if (lstat(update->binary.old_path, &st) == 0) {
+      /* Even with a newer keg available, never hide tampering in the old one. */
+      if (!bondage_verify_env_command(profile, update->name, update->binary.old_path,
+                                      NULL, errbuf, errbufsz)) return 0;
+      old_valid = 1;
+    }
+    else if (errno != ENOENT) {
+      bondage_set_error(errbuf, errbufsz, "env_command %s: cannot inspect %s: %s",
+                        update->name, update->binary.old_path, strerror(errno));
+      return 0;
+    }
+    if (!bondage_resolve_env_upgrade(update->binary.old_path, old_valid,
+                                     &update->binary.new_path, detail, sizeof(detail))) {
+      bondage_set_error(errbuf, errbufsz, "env_command %s: %s", update->name, detail);
+      return 0;
+    }
+    if (update->binary.new_path == NULL) continue;
+    if (!bondage_hash_file_string(update->binary.new_path, 1, &update->binary.new_fp,
+                                  detail, sizeof(detail))) {
+      bondage_set_error(errbuf, errbufsz, "env_command %s: %s", update->name, detail);
+      return 0;
+    }
+    if (!bondage_copy_field_owner(&update->binary.path_owner, &profile->env_command_owners[i],
+                                  errbuf, errbufsz) ||
+        !bondage_copy_field_owner(&update->binary.fp_owner, &profile->env_command_fp_owners[j],
+                                  errbuf, errbufsz)) return 0;
+    size = (size_t)(start - spec) + strlen(update->binary.new_path) + strlen(start + path_len) + 1;
+    update->command = malloc(size);
+    update->pin = malloc(name_len + 1 + strlen(update->binary.new_fp) + 1);
+    if (update->command == NULL || update->pin == NULL) goto oom;
+    snprintf(update->command, size, "%.*s%s%s", (int)(start - spec), spec,
+             update->binary.new_path, start + path_len);
+    snprintf(update->pin, name_len + 1 + strlen(update->binary.new_fp) + 1,
+             "%s=%s", update->name, update->binary.new_fp);
+    update->binary.active = 1;
+  }
+  return 1;
+oom:
+  bondage_set_error(errbuf, errbufsz, "out of memory");
+  return 0;
+}
+
+static int
+bondage_env_has_changes(const struct bondage_repin_plan *plan)
+{
+  size_t i;
+  for (i = 0; i < plan->env_count; i++) if (plan->env[i].binary.active) return 1;
+  return 0;
+}
+
+static const char *
+bondage_env_replacement(const struct bondage_repin_plan *plan,
+                        enum bondage_repin_section section, const char *section_name,
+                        const char *key, char *value)
+{
+  size_t i, len;
+  int command = strcmp(key, "env_command") == 0;
+  if (!command && strcmp(key, "env_command_fp") != 0) return NULL;
+  value = bondage_trim(value);
+  len = strlen(value);
+  if (len >= 2 && value[0] == '"' && value[len - 1] == '"') {
+    value++;
+  }
+  for (i = 0; i < plan->env_count; i++) {
+    const struct bondage_env_update *update = &plan->env[i];
+    const struct bondage_field_owner *owner = command ? &update->binary.path_owner : &update->binary.fp_owner;
+    size_t name_len = strlen(update->name);
+    if (!update->binary.active || owner->name == NULL ||
+        strcmp(owner->name, section_name) != 0 ||
+        (section == BONDAGE_REPIN_SECTION_DEFAULTS ? owner->kind != BONDAGE_OWNER_DEFAULT :
+         section == BONDAGE_REPIN_SECTION_PROFILE ? owner->kind != BONDAGE_OWNER_PROFILE : 1) ||
+        strncmp(value, update->name, name_len) != 0 || value[name_len] != '=') continue;
+    return command ? update->command : update->pin;
+  }
+  return NULL;
+}
+
+static void
+bondage_print_env_plan(const struct bondage_profile *profile, const struct bondage_repin_plan *plan)
+{
+  size_t i;
+  for (i = 0; i < plan->env_count; i++) {
+    const struct bondage_env_update *update = &plan->env[i];
+    if (!update->binary.active) continue;
+    printf("  env_command %s (profile %s; command via %s \"%s\"; pin via %s \"%s\"):\n",
+           update->name, profile->name,
+           bondage_owner_label(&update->binary.path_owner), update->binary.path_owner.name,
+           bondage_owner_label(&update->binary.fp_owner), update->binary.fp_owner.name);
+    printf("    configured: %s\n    current:    %s\n", update->binary.old_path, update->binary.new_path);
+    printf("    configured_fp: %s\n    current_fp:    %s\n", update->old_fp, update->binary.new_fp);
+  }
 }
 
 static int
@@ -946,14 +1194,60 @@ bondage_confirm_repair(void)
   return 1;
 }
 
+void
+bondage_print_repair_hint(FILE *stream, const char *config_path)
+{
+  const char *p;
+  char *absolute = realpath(config_path, NULL);
+  fprintf(stream, "For Homebrew helper upgrades, review from a host terminal:\n  bondage --config '");
+  for (p = absolute != NULL ? absolute : config_path; *p != '\0'; p++) {
+    if (*p == '\'') fputs("'\\''", stream);
+    else fputc(*p, stream);
+  }
+  fputs("' repair\n", stream);
+  free(absolute);
+}
+
+static int
+bondage_check_snapshot(const char *config_path, const struct bondage_config_snapshot *snapshot,
+                       char *errbuf, size_t errbufsz)
+{
+  char fp[80];
+  char *path = realpath(config_path, NULL);
+  int ok = path != NULL && strcmp(path, snapshot->path) == 0 &&
+    bondage_hash_file_path(path, 0, fp, sizeof(fp), errbuf, errbufsz) &&
+    strcmp(fp, snapshot->fp) == 0;
+  free(path);
+  if (!ok) bondage_set_error(errbuf, errbufsz, "config changed during repair; rerun to review a fresh plan");
+  return ok;
+}
+
+static int
+bondage_validate_repair_file(const char *path, char *errbuf, size_t errbufsz)
+{
+  struct bondage_config config;
+  size_t i;
+  int ok = 0;
+  bondage_config_init(&config);
+  if (!bondage_config_load(path, &config, errbuf, errbufsz)) goto cleanup;
+  for (i = 0; i < config.profile_count; i++) {
+    if (!bondage_verify_profile(&config, &config.profiles[i], NULL, errbuf, errbufsz)) goto cleanup;
+  }
+  ok = 1;
+cleanup:
+  bondage_config_free(&config);
+  return ok;
+}
+
 static int
 bondage_rewrite_config(const char *config_path, const struct bondage_repin_plan *plans,
-                       size_t plan_count,
+                       size_t plan_count, const struct bondage_config_snapshot *snapshot,
                        char *errbuf, size_t errbufsz)
 {
   FILE *in = NULL;
   FILE *out = NULL;
   char *tmp_path = NULL;
+  char *canonical_path = NULL;
   char current_section_name[512];
   char line[4096];
   enum bondage_repin_section section = BONDAGE_REPIN_SECTION_NONE;
@@ -963,25 +1257,31 @@ bondage_rewrite_config(const char *config_path, const struct bondage_repin_plan 
 
   current_section_name[0] = '\0';
 
-  in = fopen(config_path, "r");
+  if (snapshot != NULL && !bondage_check_snapshot(config_path, snapshot, errbuf, errbufsz)) goto cleanup;
+  canonical_path = realpath(config_path, NULL);
+  if (canonical_path == NULL) {
+    bondage_set_error(errbuf, errbufsz, "cannot resolve config %s: %s", config_path, strerror(errno));
+    goto cleanup;
+  }
+  in = fopen(canonical_path, "r");
   if (in == NULL) {
     bondage_set_error(errbuf, errbufsz, "cannot open %s: %s",
                       config_path, strerror(errno));
     goto cleanup;
   }
 
-  if (stat(config_path, &st) != 0) {
+  if (fstat(fileno(in), &st) != 0) {
     bondage_set_error(errbuf, errbufsz, "cannot stat %s: %s",
                       config_path, strerror(errno));
     goto cleanup;
   }
 
-  tmp_path = malloc(strlen(config_path) + 16);
+  tmp_path = malloc(strlen(canonical_path) + 16);
   if (tmp_path == NULL) {
     bondage_set_error(errbuf, errbufsz, "out of memory");
     goto cleanup;
   }
-  snprintf(tmp_path, strlen(config_path) + 16, "%s.tmpXXXXXX", config_path);
+  snprintf(tmp_path, strlen(canonical_path) + 16, "%s.tmpXXXXXX", canonical_path);
 
   fd = mkstemp(tmp_path);
   if (fd < 0) {
@@ -1083,6 +1383,10 @@ bondage_rewrite_config(const char *config_path, const struct bondage_repin_plan 
                current_section_name[0] != '\0') {
         candidate = bondage_profile_field_replacement(&plans[i], section,
                                                       current_section_name, key);
+        if (candidate == NULL) {
+          candidate = bondage_env_replacement(&plans[i], section, current_section_name,
+                                               key, eq + 1);
+        }
       }
       if (candidate == NULL) continue;
       /* Shared owners may repeat, but must agree before the atomic rename. */
@@ -1109,7 +1413,11 @@ bondage_rewrite_config(const char *config_path, const struct bondage_repin_plan 
     }
   }
 
-  if (fflush(out) != 0) {
+  if (ferror(in)) {
+    bondage_set_error(errbuf, errbufsz, "read failed: %s", strerror(errno));
+    goto cleanup;
+  }
+  if (fflush(out) != 0 || fsync(fileno(out)) != 0) {
     bondage_set_error(errbuf, errbufsz, "flush failed: %s", strerror(errno));
     goto cleanup;
   }
@@ -1128,7 +1436,11 @@ bondage_rewrite_config(const char *config_path, const struct bondage_repin_plan 
   }
   in = NULL;
 
-  if (rename(tmp_path, config_path) != 0) {
+  if (snapshot != NULL &&
+      (!bondage_validate_repair_file(tmp_path, errbuf, errbufsz) ||
+       !bondage_check_snapshot(config_path, snapshot, errbuf, errbufsz))) goto cleanup;
+
+  if (rename(tmp_path, canonical_path) != 0) {
     bondage_set_error(errbuf, errbufsz, "rename failed: %s", strerror(errno));
     goto cleanup;
   }
@@ -1141,6 +1453,7 @@ cleanup:
   if (fd >= 0) close(fd);
   if (!ok && tmp_path != NULL) unlink(tmp_path);
   free(tmp_path);
+  free(canonical_path);
   return ok;
 }
 
@@ -1409,7 +1722,7 @@ bondage_repin_globals(const char *config_path)
     return 0;
   }
 
-  if (!bondage_rewrite_config(config_path, &plan, 1, errbuf, sizeof(errbuf))) {
+  if (!bondage_rewrite_config(config_path, &plan, 1, NULL, errbuf, sizeof(errbuf))) {
     fprintf(stderr, "bondage: %s\n", errbuf);
     bondage_repin_plan_free(&plan);
     bondage_config_free(&config);
@@ -1451,6 +1764,7 @@ bondage_doctor(const char *config_path)
   size_t i;
   int stale = 0;
   int incomplete = 0;
+  int helper_changes = 0;
 
   memset(&global_plan, 0, sizeof(global_plan));
   memset(&suggested_profiles, 0, sizeof(suggested_profiles));
@@ -1490,15 +1804,30 @@ bondage_doctor(const char *config_path)
     const struct bondage_profile *profile = &config.profiles[i];
     struct bondage_repin_plan plan;
 
-    /* Audit helpers without executing them or automatically blessing new hashes. */
-    if (!bondage_verify_env_commands(profile, NULL, errbuf, sizeof(errbuf))) {
-      printf("profile %s: broken\n", profile->name);
+    memset(&plan, 0, sizeof(plan));
+    if (!bondage_build_env_plan(profile, &plan, errbuf, sizeof(errbuf))) {
+      int inaccessible = strstr(errbuf, "Operation not permitted") != NULL ||
+                         strstr(errbuf, "Permission denied") != NULL;
+      printf("profile %s: %s\n", profile->name, inaccessible ? "inaccessible" : "broken");
       printf("  error: %s\n", errbuf);
-      printf("  investigate the helper and update env_command/env_command_fp manually\n");
+      if (inaccessible) {
+        printf("  note: sandbox access is insufficient; rerun doctor from a host shell\n");
+        incomplete = 1;
+      }
+      else {
+        printf("  investigate the helper and update env_command/env_command_fp manually\n");
+        stale = 1;
+      }
+      bondage_repin_plan_free(&plan);
+      continue;
+    }
+    if (bondage_env_has_changes(&plan)) {
+      printf("profile %s: helper upgrade available\n", profile->name);
+      bondage_print_env_plan(profile, &plan);
+      helper_changes = 1;
       stale = 1;
     }
 
-    memset(&plan, 0, sizeof(plan));
     if (!bondage_build_repin_plan(&config, profile, &plan, errbuf, sizeof(errbuf))) {
       if (strstr(errbuf, "Operation not permitted") != NULL ||
           strstr(errbuf, "Permission denied") != NULL) {
@@ -1558,6 +1887,7 @@ bondage_doctor(const char *config_path)
   for (i = 0; i < suggested_profiles.count; i++) {
     printf("suggest: bondage repin %s %s\n", suggested_profiles.items[i], config_path);
   }
+  if (helper_changes) bondage_print_repair_hint(stdout, config_path);
   if (incomplete) {
     printf("note: one or more paths could not be checked in the current sandbox\n");
   }
@@ -1600,11 +1930,10 @@ bondage_repin(const char *profile_name, const char *config_path)
     return 1;
   }
 
-  /* These pins are manual: do not rewrite other fields only to fail verification. */
+  /* Helper changes require the reviewed repair plan, never an implicit repin. */
   if (!bondage_verify_env_commands(profile, NULL, errbuf, sizeof(errbuf))) {
-    fprintf(stderr, "bondage: %s\n"
-                    "Investigate the helper and update env_command/env_command_fp manually.\n",
-            errbuf);
+    fprintf(stderr, "bondage: %s\n", errbuf);
+    bondage_print_repair_hint(stderr, config_path);
     bondage_config_free(&config);
     return 1;
   }
@@ -1616,7 +1945,7 @@ bondage_repin(const char *profile_name, const char *config_path)
     return 1;
   }
 
-  if (!bondage_rewrite_config(config_path, &plan, 1, errbuf, sizeof(errbuf))) {
+  if (!bondage_rewrite_config(config_path, &plan, 1, NULL, errbuf, sizeof(errbuf))) {
     fprintf(stderr, "bondage: %s\n", errbuf);
     bondage_repin_plan_free(&plan);
     bondage_config_free(&config);
@@ -1706,10 +2035,17 @@ bondage_repair(const char *config_path)
   size_t i;
   int any_change = 0;
   int result = 1;
+  struct bondage_config_snapshot snapshot = { NULL, "" };
 
   bondage_config_init(&config);
   bondage_config_init(&verify_config);
 
+  snapshot.path = realpath(config_path, NULL);
+  if (snapshot.path == NULL ||
+      !bondage_hash_file_path(snapshot.path, 0, snapshot.fp, sizeof(snapshot.fp), errbuf, sizeof(errbuf))) {
+    fprintf(stderr, "bondage: cannot snapshot config %s\n", config_path);
+    goto cleanup;
+  }
   if (!bondage_config_load(config_path, &config, errbuf, sizeof(errbuf))) {
     fprintf(stderr, "bondage: %s\n", errbuf);
     goto cleanup;
@@ -1732,7 +2068,7 @@ bondage_repair(const char *config_path)
     const struct bondage_profile *profile = &config.profiles[i];
     struct bondage_repin_plan *plan = &plans[i + 1];
 
-    if (!bondage_verify_env_commands(profile, NULL, errbuf, sizeof(errbuf))) {
+    if (!bondage_build_env_plan(profile, plan, errbuf, sizeof(errbuf))) {
       fprintf(stderr, "bondage: repair refuses profile %s: %s\n"
                       "Investigate the helper and update env_command/env_command_fp manually.\n",
               profile->name, errbuf);
@@ -1743,7 +2079,7 @@ bondage_repair(const char *config_path)
       bondage_repin_plan_free(plan);
       continue;
     }
-    if (bondage_profile_has_changes(profile, plan)) {
+    if (bondage_profile_has_changes(profile, plan) || bondage_env_has_changes(plan)) {
       any_change = 1;
     }
     else {
@@ -1761,6 +2097,7 @@ bondage_repair(const char *config_path)
     bondage_print_repair_field_plan("target", &plans[i].target);
     bondage_print_repair_field_plan("interpreter", &plans[i].interpreter);
     bondage_print_repair_field_plan("package_root", &plans[i].package_root);
+    bondage_print_env_plan(&config.profiles[i - 1], &plans[i]);
   }
 
   if (!any_change) {
@@ -1786,7 +2123,29 @@ bondage_repair(const char *config_path)
 
   if (!bondage_confirm_repair()) goto cleanup;
 
-  if (!bondage_rewrite_config(config_path, plans, plan_count, errbuf, sizeof(errbuf))) {
+  /* The operator approved these exact helper candidates. Re-resolve opt and
+   * recheck old pins after confirmation, before preparing the new config. */
+  for (i = 0; i < config.profile_count; i++) {
+    struct bondage_repin_plan current;
+    size_t j;
+    int same;
+    if (!bondage_env_has_changes(&plans[i + 1])) continue;
+    memset(&current, 0, sizeof(current));
+    same = bondage_build_env_plan(&config.profiles[i], &current, errbuf, sizeof(errbuf));
+    if (same) same = current.env_count == plans[i + 1].env_count;
+    for (j = 0; same && j < current.env_count; j++) {
+      const struct bondage_profile_field_update *a = &current.env[j].binary;
+      const struct bondage_profile_field_update *b = &plans[i + 1].env[j].binary;
+      same = a->active == b->active && (!a->active ||
+             (strcmp(a->new_path, b->new_path) == 0 && strcmp(a->new_fp, b->new_fp) == 0));
+    }
+    bondage_repin_plan_free(&current);
+    if (!same) {
+      fprintf(stderr, "bondage: helper changed during repair; rerun to review a fresh plan\n");
+      goto cleanup;
+    }
+  }
+  if (!bondage_rewrite_config(config_path, plans, plan_count, &snapshot, errbuf, sizeof(errbuf))) {
     fprintf(stderr, "bondage: %s\n", errbuf);
     goto cleanup;
   }
@@ -1813,6 +2172,7 @@ bondage_repair(const char *config_path)
   result = 0;
 
 cleanup:
+  free(snapshot.path);
   for (i = 0; i < plan_count; i++) bondage_repin_plan_free(&plans[i]);
   free(plans);
   bondage_config_free(&config);

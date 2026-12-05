@@ -82,7 +82,13 @@ Implemented now:
   helper binary executed by the matching `env_command = NAME=/absolute/cmd`;
   pinning requires unique names and exact coverage after inheritance;
   pinned helpers are audited without execution by `verify`, `doctor`, and
-  `repair`, and re-hashed immediately before execution; helper drift stays manual
+  `repair`, and re-hashed immediately before execution
+- ownership-aware helper repair after terminal confirmation: discover the active
+  `opt/<formula>` keg, require a newer canonical Cellar executable in the same
+  formula and prefix, preserve arguments, and update each owning command/pin entry;
+  existing-path hash changes and unresolved moves remain manual
+- repair validates the proposed config before replacement, preserves config
+  symlinks and permissions, and rejects config or helper changes during review
 - Touch ID / local auth launch policy
 - prelaunch directory creation
 - `execve()` launch for native and script targets

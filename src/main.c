@@ -117,15 +117,18 @@ bondage_doctor_usage(const char *progname)
           "Upgrade troubleshooting loop:\n"
           "  export BONDAGE_CONF=\"${BONDAGE_CONF:-$HOME/.config/bondage/bondage.conf}\"\n"
           "  %s --config \"$BONDAGE_CONF\" doctor\n"
+          "  %s --config \"$BONDAGE_CONF\" repair          # review routine upgrades on a terminal\n"
           "  %s --config \"$BONDAGE_CONF\" repin-globals   # if doctor suggests it\n"
           "  %s --config \"$BONDAGE_CONF\" repin <profile> # if doctor suggests it\n"
           "  %s --config \"$BONDAGE_CONF\" verify <profile>\n"
           "  %s --config \"$BONDAGE_CONF\" chain <profile> -- --help\n\n"
           "Notes:\n"
+          "  - Use the same config as your launcher; helper failures print its exact repair command.\n"
+          "  - repair includes Homebrew env_command upgrades without running credential helpers.\n"
           "  - repin-globals refreshes shared helpers such as nono, envchain, and touchid-check.\n"
           "  - repin <profile> refreshes only the selected tool family or its owning defaults block.\n"
           "  - doctor prints exact suggest: commands when it detects repairable drift.\n",
-          progname, progname, progname, progname, progname, progname);
+          progname, progname, progname, progname, progname, progname, progname);
 }
 
 static int
@@ -536,6 +539,7 @@ bondage_verify(const char *profile_name, const char *config_path)
     bondage_format_verify_failure(&config, profile, config_path,
                                   errbuf, final_errbuf, sizeof(final_errbuf));
     fprintf(stderr, "bondage: %s\n", final_errbuf);
+    if (strncmp(errbuf, "env_command ", 12) == 0) bondage_print_repair_hint(stderr, config_path);
     bondage_config_free(&config);
     return 1;
   }
@@ -569,6 +573,7 @@ bondage_argv_or_exec(const char *profile_name, const char *config_path,
     bondage_format_verify_failure(&config, profile, config_path,
                                   errbuf, final_errbuf, sizeof(final_errbuf));
     fprintf(stderr, "bondage: %s\n", final_errbuf);
+    if (strncmp(errbuf, "env_command ", 12) == 0) bondage_print_repair_hint(stderr, config_path);
     bondage_config_free(&config);
     return 1;
   }

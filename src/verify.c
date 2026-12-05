@@ -810,6 +810,7 @@ bondage_verify_env_command(const struct bondage_profile *profile,
   size_t name_len = strlen(name);
   const char *expected_fp = NULL;
   char actual_fp[BONDAGE_SHA256_STRLEN];
+  char detail[512];
 
   if (profile->env_command_fp.count == 0) return 1;
   for (i = 0; i < profile->env_command_fp.count; i++) {
@@ -825,7 +826,8 @@ bondage_verify_env_command(const struct bondage_profile *profile,
                       name);
     return 0;
   }
-  if (!bondage_hash_file_path(path, 1, actual_fp, sizeof(actual_fp), errbuf, errbufsz)) {
+  if (!bondage_hash_file_path(path, 1, actual_fp, sizeof(actual_fp), detail, sizeof(detail))) {
+    bondage_set_error(errbuf, errbufsz, "env_command %s: %s", name, detail);
     return 0;
   }
   if (strcmp(expected_fp, actual_fp) != 0) {

@@ -155,6 +155,7 @@ Cellar path and fingerprint rather than the `/opt/homebrew/bin` symlink.
 ./bondage --version
 ./bondage [--config <path>] status [config]
 ./bondage [--config <path>] doctor [config]
+./bondage [--config <path>] repair [config]
 ./bondage [--config <path>] verify <profile> [config]
 ./bondage [--config <path>] repin <profile> [config]
 ./bondage [--config <path>] repin-globals [config]
@@ -296,10 +297,21 @@ The lists inherit like other list keys, and coverage is checked after inheritanc
 
 `verify`, `doctor`, and `repair` check pinned helpers without executing them.
 Launch rechecks each helper immediately before execution and fails closed on a
-mismatch. Helper drift requires investigation and a manual update of the owning
-`env_command` / `env_command_fp` entries; `repin` does not refresh these entries,
-and `repair` refuses to bless them automatically. Unpinned helpers remain an
-explicit opt-out.
+mismatch. After a Homebrew helper upgrade, run `doctor` with the same config as
+your launcher, then use its printed `repair` command from a host terminal.
+`repair` shows the replacement paths and hashes before asking for confirmation.
+It updates each `env_command` and matching pin in its owning defaults block or
+profile, preserving the command's arguments. `repin` does not refresh helper
+pins. Unpinned helpers remain an explicit opt-out.
+
+Helper discovery follows Homebrew's `opt/<formula>` link, then pins the resolved
+Cellar executable. The candidate must be a newer version in the same formula
+and prefix, with the same relative executable path. `doctor` also reports this
+upgrade when the old pinned version still exists; `verify` continues to accept
+that old version while its pin is valid. A missing active keg, downgrade,
+redirect outside that formula, or changed hash at the old path requires manual
+investigation. These checks identify a possible upgrade, not its provenance;
+the operator still decides whether to trust the new binary.
 
 `status`, `verify`, `doctor`, and `repin` report where inherited pin fields
 come from. If `repin codex` refreshes `defaults "codex-target"`, every profile
@@ -324,10 +336,7 @@ Minimum troubleshooting loop:
 export BONDAGE_CONF="${BONDAGE_CONF:-$HOME/.config/bondage/bondage.conf}"
 
 bondage --config "$BONDAGE_CONF" doctor
-bondage --config "$BONDAGE_CONF" repin-globals
-bondage --config "$BONDAGE_CONF" doctor
-bondage --config "$BONDAGE_CONF" repin codex    # only if doctor suggests it
-bondage --config "$BONDAGE_CONF" repin claude   # only if doctor suggests it
+bondage --config "$BONDAGE_CONF" repair         # review routine upgrades on a terminal
 bondage --config "$BONDAGE_CONF" verify codex
 bondage --config "$BONDAGE_CONF" verify claude
 bondage --config "$BONDAGE_CONF" chain codex -- --help
@@ -358,19 +367,26 @@ mislabel the path as stale or suggest a repin.
 `repair` is the interactive batch pass. It runs the same analysis, prints every
 pending repin as one plan, asks for a typed `yes` on a real terminal, and then
 applies the changes atomically. Different profiles retain their own targets,
-interpreters, and package roots; shared-owner updates must agree. It refuses:
+interpreters, and package roots; shared-owner updates must agree. Before replacing
+the config, it verifies every profile in the proposed file and checks that the
+config and helper candidates still match the reviewed plan. Config symlinks and
+file permissions are preserved. It refuses:
 
 - non-interactive use (piped answers, scripts, CI), because blessing a new
   binary must stay a human decision
 - same-version fingerprint changes, because a binary whose hash changed
   without a version move is a tamper signal, not a package-manager upgrade;
   those stay manual via `repin` / `repin-globals` after you investigate
-- missing or mismatched pinned `env_command` helpers, which require manual
-  investigation and config updates
+- pinned `env_command` changes that cannot be resolved to a newer active Homebrew
+  version in the same formula; hash changes at an existing helper path still
+  require investigation and manual updates to `env_command` / `env_command_fp`
 
-Everything `repair` blesses is a change you could already bless manually; it
-only removes the copy-paste between `doctor` and the individual `repin`
-commands.
+`repair` never runs credential helpers, loads envchain, or launches an agent.
+Run it directly from a host terminal if the agent cannot start. Helper failures
+print a shell-quoted repair command with the actual config path, so recovery
+does not depend on remembering which config a wrapper selected. Shell recovery
+aliases should reuse the launcher's config resolver and pass `--config`
+explicitly; binary discovery and trust decisions belong in Bondage.
 
 `repin-globals` is the narrow maintenance command for shared helpers only. Use
 it when the drift is in `nono`, `envchain`, or `touchid-check`, not in a tool
