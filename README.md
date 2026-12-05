@@ -325,7 +325,7 @@ trees as explicit change events.
 
 Current public baseline:
 
-- `agent-bondage` / `bondage` 0.2.8
+- `agent-bondage` / `bondage` 0.3.2
 - `touchid-check` 0.2.7
 - Homebrew-managed `nono` should be cleaned up before repinning if old kegs
   remain installed
@@ -499,6 +499,14 @@ Notes:
   names, tab colors, and small prompt-shaping helpers
 
 ## Release Notes
+
+### 0.3.2
+
+- repair pinned credential helpers after Homebrew upgrades with a reviewed plan
+- detect newer active helper versions before cleanup removes the old version
+- print recovery commands with the launcher's actual config path
+- preserve helper arguments, shared defaults, config symlinks, and file permissions
+- verify the proposed config and recheck helpers before applying a repair
 
 ### 0.3.1
 

@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -Wall -Wextra -Werror -std=c99 -pedantic
 CPPFLAGS ?= -Iinclude
 LDFLAGS ?=
-VERSION := 0.3.1
+VERSION := 0.3.2
 CPPFLAGS += -DBONDAGE_VERSION=\"$(VERSION)\"
 
 BIN := bondage
