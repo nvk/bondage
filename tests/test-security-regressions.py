@@ -69,7 +69,7 @@ class SecurityRegressions(unittest.TestCase):
             f"env_command_fp = FIRST={pin}\n" + extra
         )))
 
-    def repair(self, conf):
+    def repair(self, conf, before_confirm=None, answer="yes"):
         master, slave = pty.openpty()
         proc = subprocess.Popen(
             [str(BINARY), "repair", str(conf)], stdin=slave, stdout=slave, stderr=slave,
@@ -91,7 +91,9 @@ class SecurityRegressions(unittest.TestCase):
                         break
                     output += chunk
                     if not confirmed and b"Type 'yes'" in output:
-                        os.write(master, b"yes\n")
+                        if before_confirm is not None:
+                            before_confirm()
+                        os.write(master, (answer + "\n").encode())
                         confirmed = True
                 elif proc.poll() is not None:
                     break
@@ -171,6 +173,222 @@ class SecurityRegressions(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertFalse(self.marker.exists())
         self.assertIn("ok: env_command FIRST", self.run_bondage("verify", "test", conf).stdout)
+
+    def brew_helper(self, keep_old=False):
+        old = self.executable("Cellar/gh/1.0/bin/gh", 'printf ran > "$1"; printf old')
+        old_fp = self.fingerprint(old)
+        new = self.executable("Cellar/gh/2.0/bin/gh", 'printf ran > "$1"; printf new')
+        opt = self.root / "opt/gh"
+        opt.parent.mkdir(parents=True, exist_ok=True)
+        opt.symlink_to(new.parent.parent)
+        if not keep_old:
+            old.unlink()
+        return old, old_fp, new, opt
+
+    def brew_helper_config(self, keep_old=False, shared=False):
+        old, old_fp, new, opt = self.brew_helper(keep_old)
+        commands = (
+            f'env_command = "GH_TOKEN=\t{old}\t{self.marker} auth token"\n'
+            f"env_command = GITHUB_TOKEN={old} {self.marker} auth token\n"
+        )
+        pins = (f'env_command_fp = "GITHUB_TOKEN={old_fp}"\n'
+                f"env_command_fp = GH_TOKEN={old_fp}\n")
+        if shared:
+            sections = ('[defaults "commands"]\n' + commands +
+                        '[defaults "pins"]\n' + pins +
+                        self.profile("a", extra="inherits = commands,pins\n") +
+                        self.profile("b", extra="inherits = commands,pins\n"))
+        else:
+            sections = self.profile(extra=commands + pins)
+        return self.config(sections), old, old_fp, new, opt
+
+    def test_brew_helper_upgrade_repairs_shared_commands_and_separate_pin_owners(self):
+        conf, old, _, new, _ = self.brew_helper_config(shared=True)
+        original = conf.read_bytes()
+        doctor = self.run_bondage("doctor", conf)
+        self.assertNotEqual(doctor.returncode, 0)
+        for value in ("helper upgrade available", "GH_TOKEN", "GITHUB_TOKEN",
+                      'command via defaults "commands"', 'pin via defaults "pins"',
+                      "profile a", "profile b", "--config", "repair"):
+            self.assertIn(value, doctor.stdout)
+        self.assertEqual(conf.read_bytes(), original)
+        for args in (("verify", "a"), ("exec", "a"), ("repin", "a")):
+            proc = self.run_bondage(*args, conf)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("env_command GH_TOKEN", proc.stderr)
+            self.assertIn("repair", proc.stderr)
+            self.assertEqual(conf.read_bytes(), original)
+        output = self.assert_repaired(conf)
+        self.assertIn(self.fingerprint(new), output)
+        content = conf.read_text()
+        self.assertNotIn(str(old), content)
+        self.assertIn(f"GH_TOKEN=\t{new}\t{self.marker} auth token", content)
+        self.assertEqual(content.count("env_command ="), 2)
+        self.assertEqual(content.count("env_command_fp ="), 2)
+        for profile in ("a", "b"):
+            self.assertEqual(self.run_bondage("verify", profile, conf).returncode, 0)
+        self.assertFalse(self.marker.exists())
+
+    def test_doctor_detects_active_helper_upgrade_before_cleanup(self):
+        conf, old, _, new, _ = self.brew_helper_config(keep_old=True)
+        self.assertEqual(self.run_bondage("verify", "test", conf).returncode, 0)
+        # A newer, inactive keg must not override Homebrew's active selection.
+        self.executable("Cellar/gh/99.0/bin/gh", "exit 1")
+        doctor = self.run_bondage("doctor", conf)
+        self.assertNotEqual(doctor.returncode, 0)
+        self.assertIn(str(new), doctor.stdout)
+        self.assertNotIn("99.0", doctor.stdout)
+        self.assert_repaired(conf)
+        self.assertTrue(old.exists())
+        self.assertFalse(self.marker.exists())
+
+    def test_helper_upgrade_preserves_config_symlink_and_permissions(self):
+        conf, _, _, _, _ = self.brew_helper_config()
+        conf.chmod(0o640)
+        link = self.root / "config link's.conf"
+        link.symlink_to(conf)
+        doctor = self.run_bondage("doctor", link)
+        self.assertIn(f"bondage --config '{conf}' repair", doctor.stdout)
+        self.assert_repaired(link)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o640)
+
+    def test_repair_hint_quotes_the_actual_config_path(self):
+        conf, _, _, _, _ = self.brew_helper_config()
+        renamed = self.root / "user's config.conf"
+        conf.rename(renamed)
+        proc = self.run_bondage("verify", "test", renamed)
+        self.assertIn("user'\\''s config.conf' repair", proc.stderr)
+
+    def test_helper_upgrade_requires_terminal_confirmation(self):
+        conf, _, _, _, _ = self.brew_helper_config()
+        before = conf.read_bytes()
+        proc = self.run_bondage("repair", conf)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("requires an interactive terminal", proc.stderr)
+        code, output = self.repair(conf, answer="no")
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(conf.read_bytes(), before)
+        self.assertFalse(self.marker.exists())
+
+    def test_helper_upgrade_does_not_hide_old_binary_tampering(self):
+        conf, old, _, _, _ = self.brew_helper_config(keep_old=True)
+        old.write_text(old.read_text() + "# changed\n")
+        self.assert_refused_unchanged(conf, "env_command GH_TOKEN fingerprint mismatch")
+        self.assertFalse(self.marker.exists())
+
+    def test_helper_upgrade_refuses_missing_active_keg_downgrades_and_escapes(self):
+        for problem in ("missing-opt", "downgrade", "formula-escape", "executable-escape", "nonexecutable"):
+            with self.subTest(problem=problem):
+                # Keep each subcase independent, including inherited config state.
+                self.setUp()
+                conf, _, _, new, opt = self.brew_helper_config()
+                if problem == "missing-opt":
+                    opt.unlink()
+                elif problem in ("downgrade", "formula-escape"):
+                    relative = "Cellar/gh/0.5/bin/gh" if problem == "downgrade" else "Cellar/other/3.0/bin/gh"
+                    other = self.executable(relative, "exit 0")
+                    opt.unlink()
+                    opt.symlink_to(other.parent.parent)
+                elif problem == "executable-escape":
+                    new.unlink()
+                    new.symlink_to(self.target)
+                else:
+                    new.chmod(0o644)
+                self.assert_refused_unchanged(conf, "env_command GH_TOKEN")
+                self.assertFalse(self.marker.exists())
+
+    def test_helper_repair_rechecks_config_candidates_and_opt_after_confirmation(self):
+        for problem in ("config", "candidate", "opt", "old-binary", "config-link"):
+            with self.subTest(problem=problem):
+                self.setUp()
+                conf, old, _, new, opt = self.brew_helper_config(keep_old=True)
+                before = conf.read_bytes()
+                link = self.root / "config-link"
+                link.symlink_to(conf)
+                other = self.root / "other.conf"
+                other.write_bytes(before)
+
+                def mutate():
+                    if problem == "config":
+                        conf.write_bytes(before + b"# concurrent edit\n")
+                    elif problem in ("candidate", "old-binary"):
+                        artifact = new if problem == "candidate" else old
+                        artifact.write_text(artifact.read_text() + "# changed\n")
+                    elif problem == "opt":
+                        replacement = self.executable("Cellar/gh/3.0/bin/gh", "exit 0")
+                        opt.unlink()
+                        opt.symlink_to(replacement.parent.parent)
+                    else:
+                        link.unlink()
+                        link.symlink_to(other)
+
+                code, output = self.repair(link, before_confirm=mutate)
+                self.assertNotEqual(code, 0, output)
+                self.assertIn("changed during repair", output)
+                expected = before + b"# concurrent edit\n" if problem == "config" else before
+                self.assertEqual(conf.read_bytes(), expected)
+                self.assertEqual(other.read_bytes(), before)
+                self.assertTrue(link.is_symlink())
+                self.assertFalse(self.marker.exists())
+
+    def test_invalid_other_profile_prevents_committing_helper_repair(self):
+        conf, _, _, _, _ = self.brew_helper_config()
+        with conf.open("a") as stream:
+            stream.write(self.profile("broken", target=self.root / "missing", fp=ZERO_FP))
+        before = conf.read_bytes()
+        code, output = self.repair(conf)
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(conf.read_bytes(), before)
+        self.assertFalse(self.marker.exists())
+
+    def test_helper_repair_and_target_upgrade_with_unchanged_helper_profile(self):
+        conf, _, _, new, _ = self.brew_helper_config()
+        old_target, _ = self.upgrade("target")
+        with conf.open("a") as stream:
+            stream.write(self.profile("target-upgrade", old_target, ZERO_FP))
+            stream.write(self.profile("unchanged", extra=(
+                f"env_command = FIRST={self.helper} {self.marker}\n"
+                f"env_command_fp = FIRST={self.fingerprint(self.helper)}\n")))
+        self.assert_repaired(conf)
+        self.assertIn(str(new), conf.read_text())
+        self.assertFalse(self.marker.exists())
+
+    def test_shared_helper_pin_conflict_refuses_without_writing(self):
+        old, _, _, _ = self.brew_helper()
+        new_other = self.executable("Cellar/other/2.0/bin/gh", "printf other")
+        (self.root / "opt/other").symlink_to(new_other.parent.parent)
+        old_other = self.root / "Cellar/other/1.0/bin/gh"
+        conf = self.config('[defaults "pins"]\n' +
+                           f'env_command_fp = "FIRST={ZERO_FP}"\n' +
+                           self.profile("a", extra=("inherits = pins\n" +
+                               f"env_command = FIRST={old} {self.marker}\n")) +
+                           self.profile("b", extra=("inherits = pins\n" +
+                               f"env_command = FIRST={old_other} {self.marker}\n")))
+        self.assert_refused_unchanged(conf, "conflicting repin updates for env_command_fp")
+        self.assertFalse(self.marker.exists())
+
+    def test_inaccessible_helper_is_incomplete_without_repin_advice(self):
+        helper = self.executable("inaccessible/helper", "printf secret")
+        conf = self.config(self.profile(extra=(
+            f"env_command = FIRST={helper}\n"
+            f"env_command_fp = FIRST={self.fingerprint(helper)}\n")))
+        helper.parent.chmod(0o000)
+        try:
+            proc = self.run_bondage("doctor", conf)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("profile test: inaccessible", proc.stdout)
+            self.assertIn("status: incomplete", proc.stdout)
+            self.assertNotIn("suggest:", proc.stdout)
+            self.assertNotIn("update env_command", proc.stdout)
+        finally:
+            helper.parent.chmod(0o755)
+
+    def test_helper_version_comparison_cannot_wrap_into_a_downgrade(self):
+        conf, old, _, _, _ = self.brew_helper_config()
+        older_pin = old.parent.parent.parent / "18446744073709551617.0/bin/gh"
+        conf.write_text(conf.read_text().replace(str(old), str(older_pin)))
+        self.assert_refused_unchanged(conf, "not a newer version")
 
     def test_stale_missing_and_nonexecutable_helpers_fail_audits(self):
         for problem in ("stale", "missing", "nonexecutable"):

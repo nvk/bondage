@@ -151,14 +151,15 @@ The maintenance path should now be:
 export BONDAGE_CONF="${BONDAGE_CONF:-$HOME/.config/bondage/bondage.conf}"
 
 bondage --config "$BONDAGE_CONF" doctor
-bondage --config "$BONDAGE_CONF" repin-globals
-bondage --config "$BONDAGE_CONF" repin codex
+bondage --config "$BONDAGE_CONF" repair
 bondage --config "$BONDAGE_CONF" verify codex
 ```
 
 Use the commands narrowly:
 
 - `doctor` checks the whole config and tells you what drifted
+- `repair` shows routine upgrades, including pinned credential helpers such as
+  `gh`, and asks for a typed `yes` on a terminal before applying them
 - `repin-globals` only refreshes shared helpers like `nono`, `envchain`, and
   `touchid-check`
 - `repin <profile>` refreshes the selected tool family and any matching sibling
@@ -166,6 +167,13 @@ Use the commands narrowly:
   the pin came from a defaults block, `repin` rewrites that defaults block
 - `verify` still fails closed, but when it recognizes a moved Homebrew version
   it now tells you which `repin` command to run
+
+Run recovery from your normal terminal, using the same config as the launcher.
+If a wrapper selects your config, use the exact repair command printed by the
+helper failure or `doctor`. Repair checks files without running `gh auth token`,
+envchain, or an agent. For credential helpers, `doctor` can spot the new active
+Homebrew version before cleanup removes the old one. Changed hashes at an
+existing path still require investigation.
 
 If Homebrew leaves an old `nono` keg installed, a config pinned to that old
 version can still look valid. After upgrading `nono`, clean up the old keg

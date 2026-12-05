@@ -211,6 +211,16 @@ bondage_replace_field_owner(struct bondage_field_owner *owner,
 static void
 bondage_free_profile(struct bondage_profile *profile)
 {
+  size_t i;
+
+  for (i = 0; profile->env_command_owners != NULL && i < profile->env_command.count; i++) {
+    bondage_free_field_owner(&profile->env_command_owners[i]);
+  }
+  for (i = 0; profile->env_command_fp_owners != NULL && i < profile->env_command_fp.count; i++) {
+    bondage_free_field_owner(&profile->env_command_fp_owners[i]);
+  }
+  free(profile->env_command_owners);
+  free(profile->env_command_fp_owners);
   free(profile->name);
   bondage_free_string_list(&profile->inherits);
   free(profile->namespace_name);
@@ -570,6 +580,39 @@ bondage_apply_owned_string(char **dst,
 }
 
 static int
+bondage_copy_owned_list(struct bondage_string_list *dst,
+                        struct bondage_field_owner **owners,
+                        const struct bondage_string_list *src,
+                        enum bondage_owner_kind kind, const char *name,
+                        char *errbuf, size_t errbufsz)
+{
+  struct bondage_field_owner *grown;
+  size_t i;
+
+  if (src->count == 0) return 1;
+  grown = realloc(*owners, (dst->count + src->count) * sizeof(*grown));
+  if (grown == NULL) {
+    bondage_set_error(errbuf, errbufsz, "out of memory");
+    return 0;
+  }
+  *owners = grown;
+  for (i = 0; i < src->count; i++) {
+    char *copy = bondage_xstrdup(name);
+    if (copy == NULL) {
+      bondage_set_error(errbuf, errbufsz, "out of memory");
+      return 0;
+    }
+    if (!bondage_string_list_append(dst, src->items[i], errbuf, errbufsz)) {
+      free(copy);
+      return 0;
+    }
+    grown[dst->count - 1].kind = kind;
+    grown[dst->count - 1].name = copy;
+  }
+  return 1;
+}
+
+static int
 bondage_apply_profile_values(struct bondage_profile *dst,
                              const struct bondage_profile *src,
                              enum bondage_owner_kind owner_kind,
@@ -636,10 +679,12 @@ bondage_apply_profile_values(struct bondage_profile *dst,
                                 errbuf, errbufsz)) return 0;
   if (!bondage_copy_string_list(&dst->env_set, &src->env_set,
                                 errbuf, errbufsz)) return 0;
-  if (!bondage_copy_string_list(&dst->env_command, &src->env_command,
-                                errbuf, errbufsz)) return 0;
-  if (!bondage_copy_string_list(&dst->env_command_fp, &src->env_command_fp,
-                                errbuf, errbufsz)) return 0;
+  if (!bondage_copy_owned_list(&dst->env_command, &dst->env_command_owners,
+                               &src->env_command, owner_kind, owner_name,
+                               errbuf, errbufsz)) return 0;
+  if (!bondage_copy_owned_list(&dst->env_command_fp, &dst->env_command_fp_owners,
+                               &src->env_command_fp, owner_kind, owner_name,
+                               errbuf, errbufsz)) return 0;
   if (!bondage_copy_string_list(&dst->ensure_dir, &src->ensure_dir,
                                 errbuf, errbufsz)) return 0;
 
